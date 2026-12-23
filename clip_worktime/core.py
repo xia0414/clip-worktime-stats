@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Callable, Iterable, Optional
 
 APP_NAME = "CLIP 工时统计"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 # Optional convenience for local use: set CLIP_WORKTIME_FOLDER to a folder path.
 # The public build ships with no personal default folder.
 DEFAULT_FOLDER = os.environ.get("CLIP_WORKTIME_FOLDER", "").strip()
@@ -59,6 +59,7 @@ class ClipResult:
     error: str = ""
     file_size: int = 0
     modified_ns: int = 0
+    created_ns: int = 0
 
     @property
     def filename(self) -> str:
@@ -83,6 +84,24 @@ class ClipResult:
         except (OverflowError, OSError, ValueError):
             return ""
 
+    @property
+    def created_text(self) -> str:
+        if not self.created_ns:
+            return ""
+        try:
+            return datetime.fromtimestamp(self.created_ns / 1_000_000_000).strftime("%Y-%m-%d %H:%M:%S")
+        except (OverflowError, OSError, ValueError):
+            return ""
+
+    @property
+    def created_local(self) -> Optional[datetime]:
+        if not self.created_ns:
+            return None
+        try:
+            return datetime.fromtimestamp(self.created_ns / 1_000_000_000)
+        except (OverflowError, OSError, ValueError):
+            return None
+
 
 @dataclass(frozen=True)
 class Summary:
@@ -103,6 +122,22 @@ class FolderSummary:
     recorded_files: int
     error_files: int
     total_ms: int
+    average_ms: float
+
+
+@dataclass(frozen=True)
+class TimeBucket:
+    """One year or one month of files grouped by their creation time."""
+
+    period: str
+    label: str
+    year: int
+    month: Optional[int]
+    total_ms: int
+    files: int
+    recorded_files: int
+    no_record_files: int
+    error_files: int
     average_ms: float
 
 
@@ -256,12 +291,15 @@ def read_work_time(path: str, root: Optional[str] = None) -> ClipResult:
     except OSError as exc:
         return ClipResult(path=path, root=root, status=STATUS_ERROR, error=f"无法访问文件：{exc}")
     modified_ns = getattr(stat, "st_mtime_ns", int(stat.st_mtime * 1_000_000_000))
+    # Windows exposes file creation time through st_birthtime_ns (Python 3.12+)
+    # and st_ctime_ns. Prefer the explicit birth time where available.
+    created_ns = getattr(stat, "st_birthtime_ns", 0) or getattr(stat, "st_ctime_ns", 0) or int(getattr(stat, "st_birthtime", getattr(stat, "st_ctime", 0)) * 1_000_000_000)
     size = stat.st_size
     try:
         payload = _read_sqlite_payload(path)
         values = _query_work_times(payload)
         if not values:
-            return ClipResult(path, root, STATUS_NO_RECORD, None, 0, 0, "", size, modified_ns)
+            return ClipResult(path=path, root=root, status=STATUS_NO_RECORD, work_ms=None, file_size=size, modified_ns=modified_ns, created_ns=created_ns)
         valid: list[int] = []
         for value in values:
             if value is None:
@@ -272,7 +310,7 @@ def read_work_time(path: str, root: Optional[str] = None) -> ClipResult:
                 raise ClipFormatError("CanvasWorkTime 数值异常")
             valid.append(int(value))
         if not valid:
-            return ClipResult(path, root, STATUS_NO_RECORD, None, len(values), 0, "", size, modified_ns)
+            return ClipResult(path=path, root=root, status=STATUS_NO_RECORD, work_ms=None, canvas_count=len(values), file_size=size, modified_ns=modified_ns, created_ns=created_ns)
         return ClipResult(
             path=path,
             root=root,
@@ -283,13 +321,14 @@ def read_work_time(path: str, root: Optional[str] = None) -> ClipResult:
             error="",
             file_size=size,
             modified_ns=modified_ns,
+            created_ns=created_ns,
         )
     except ClipFormatError as exc:
-        return ClipResult(path, root, STATUS_ERROR, None, 0, 0, str(exc), size, modified_ns)
+        return ClipResult(path=path, root=root, status=STATUS_ERROR, error=str(exc), file_size=size, modified_ns=modified_ns, created_ns=created_ns)
     except (OSError, PermissionError) as exc:
-        return ClipResult(path, root, STATUS_ERROR, None, 0, 0, f"读取文件失败：{exc}", size, modified_ns)
+        return ClipResult(path=path, root=root, status=STATUS_ERROR, error=f"读取文件失败：{exc}", file_size=size, modified_ns=modified_ns, created_ns=created_ns)
     except Exception as exc:  # keep a whole batch alive if one project is unusual
-        return ClipResult(path, root, STATUS_ERROR, None, 0, 0, f"解析失败：{type(exc).__name__}: {exc}", size, modified_ns)
+        return ClipResult(path=path, root=root, status=STATUS_ERROR, error=f"解析失败：{type(exc).__name__}: {exc}", file_size=size, modified_ns=modified_ns, created_ns=created_ns)
 
 
 def find_clip_files(root: str) -> list[tuple[str, str]]:
@@ -371,9 +410,66 @@ def group_by_folder(records: Iterable[ClipResult]) -> list[FolderSummary]:
     return rows
 
 
+def _make_time_bucket(period: str, label: str, year: int, month: Optional[int], items: list[ClipResult]) -> TimeBucket:
+    recorded = [r for r in items if r.status == STATUS_OK and r.work_ms is not None]
+    total_ms = sum(r.work_ms or 0 for r in recorded)
+    return TimeBucket(
+        period=period,
+        label=label,
+        year=year,
+        month=month,
+        total_ms=total_ms,
+        files=len(items),
+        recorded_files=len(recorded),
+        no_record_files=sum(1 for r in items if r.status == STATUS_NO_RECORD),
+        error_files=sum(1 for r in items if r.status == STATUS_ERROR),
+        average_ms=(total_ms / len(recorded)) if recorded else 0.0,
+    )
+
+
+def available_creation_years(records: Iterable[ClipResult]) -> list[int]:
+    """Years that contain at least one file with a usable creation timestamp (newest first)."""
+    years: set[int] = set()
+    for record in records:
+        created = record.created_local
+        if created is not None:
+            years.add(created.year)
+    return sorted(years, reverse=True)
+
+
+def aggregate_by_year(records: Iterable[ClipResult]) -> list[TimeBucket]:
+    """Group by file creation year. Each file contributes to exactly one year."""
+    groups: dict[int, list[ClipResult]] = defaultdict(list)
+    for record in records:
+        created = record.created_local
+        if created is None:
+            continue
+        groups[created.year].append(record)
+    return [_make_time_bucket(str(year), f"{year}年", year, None, groups[year]) for year in sorted(groups)]
+
+
+def aggregate_by_month(records: Iterable[ClipResult], year: int) -> list[TimeBucket]:
+    """Return 12 calendar-month buckets for one creation year, January..December.
+
+    Only files whose creation time falls in ``year`` are counted. Months with no
+    files are returned with zero totals so the chart always has a complete year.
+    """
+    groups: dict[int, list[ClipResult]] = {month: [] for month in range(1, 13)}
+    for record in records:
+        created = record.created_local
+        if created is None or created.year != year:
+            continue
+        groups[created.month].append(record)
+    return [
+        _make_time_bucket(f"{year}-{month:02d}", f"{month}月", year, month, groups[month])
+        for month in range(1, 13)
+    ]
+
+
 CSV_HEADERS = [
     "文件名",
     "相对文件夹",
+    "创建时间",
     "累计工作时间",
     "工作时间(毫秒)",
     "画布数",
@@ -394,6 +490,7 @@ def export_csv(records: Iterable[ClipResult], csv_path: str) -> None:
                 [
                     r.filename,
                     r.folder_display,
+                    r.created_text,
                     format_detailed(r.work_ms) if r.status == STATUS_OK else "",
                     r.work_ms if r.status == STATUS_OK else "",
                     r.canvas_count if r.status != STATUS_ERROR else "",

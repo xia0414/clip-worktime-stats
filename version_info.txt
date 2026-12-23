@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 0, 1, 0),
-    prodvers=(1, 0, 1, 0),
+    filevers=(1, 1, 0, 0),
+    prodvers=(1, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404B0',
         [StringStruct('CompanyName', ''),
          StringStruct('FileDescription', 'CLIP 工时统计 - 统计 Clip Studio Paint .clip 文件的累计工作时间'),
-         StringStruct('FileVersion', '1.0.1'),
+         StringStruct('FileVersion', '1.1.0'),
          StringStruct('InternalName', 'ClipWorkTimeStats'),
          StringStruct('LegalCopyright', ''),
          StringStruct('OriginalFilename', 'CLIP工时统计.exe'),
          StringStruct('ProductName', 'CLIP 工时统计'),
-         StringStruct('ProductVersion', '1.0.1')]
+         StringStruct('ProductVersion', '1.1.0')]
       )
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])

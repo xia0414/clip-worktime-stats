@@ -37,17 +37,13 @@ def main(argv: list[str] | None = None) -> int:
         prog="clip-worktime",
         description="只读统计文件夹中所有 .clip 文件的累计工作时间（CanvasWorkTime）。",
     )
-    parser.add_argument("folder", nargs="?", default=None, help="要递归扫描的文件夹")
+    parser.add_argument("folder", nargs="?", default=DEFAULT_FOLDER, help="要递归扫描的文件夹")
     parser.add_argument("--csv", metavar="文件", help="将明细导出为 UTF-8 CSV")
     parser.add_argument("--no-color", action="store_true", help="保留参数；输出本身不含颜色控制符")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     args = parser.parse_args(argv)
 
-    folder_arg = args.folder if args.folder is not None else DEFAULT_FOLDER
-    if not folder_arg:
-        print("错误：请指定要扫描的文件夹。\n用法：clip-worktime <文件夹路径> [--csv 输出.csv]", file=sys.stderr)
-        return 2
-    root = os.path.abspath(os.path.expanduser(folder_arg))
+    root = os.path.abspath(os.path.expanduser(args.folder))
     if not os.path.isdir(root):
         print(f"错误：文件夹不存在或不可访问：{root}", file=sys.stderr)
         return 2
@@ -92,19 +88,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"平均 {format_human(round(summary.average_ms))}；单文件最长 {format_hms(summary.max_ms)}（{summary.max_file}）")
 
     print("\n=== 文件明细（按累计工作时间从高到低） ===")
-    print(f"{'累计工作时间':<16} {'文件夹':<24} 文件名")
-    print("-" * 76)
+    print(f"{'累计工作时间':<16} {'创建时间':<19} {'文件夹':<20} 文件名")
+    print("-" * 96)
     ordered = sorted(
         records,
         key=lambda r: (0 if r.status == STATUS_OK else 1, -(r.work_ms or 0), r.folder.casefold(), r.filename.casefold()),
     )
     for r in ordered:
         duration = format_detailed(r.work_ms) if r.status == STATUS_OK else ("未记录" if r.error == "" else "读取失败")
+        created = r.created_text or "—"
         location = display_folder(r.folder)
-        if len(location) > 22:
-            location = "…" + location[-21:]
+        if len(location) > 18:
+            location = "…" + location[-17:]
         name = r.filename if len(r.filename) <= 42 else r.filename[:39] + "…"
-        print(f"{duration:<16} {location:<24} {name}")
+        print(f"{duration:<16} {created:<19} {location:<20} {name}")
 
     print("\n=== 按文件夹汇总 ===")
     print(f"{'累计工作时间':<16} {'文件数':>5} {'已记录':>5}  平均      文件夹")

@@ -13,6 +13,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
 
+from .charts import BarChart
 from .core import (
     APP_NAME,
     APP_VERSION,
@@ -23,6 +24,10 @@ from .core import (
     STATUS_OK,
     ClipResult,
     FolderSummary,
+    TimeBucket,
+    aggregate_by_month,
+    aggregate_by_year,
+    available_creation_years,
     export_csv,
     format_detailed,
     format_hms,
@@ -95,6 +100,10 @@ class ClipWorkTimeApp:
         self.folder_sort_column = "total"
         self.folder_sort_desc = True
         self._poll_job: Optional[str] = None
+        self.chart_mode = "year"
+        self.chart_years: list[int] = []
+        self.chart_buckets: list[TimeBucket] = []
+        self.chart_selected: Optional[int] = None
 
         # The factory default points to this machine's artwork folder. On another
         # computer that path will not exist, so start in a friendly empty state
@@ -113,6 +122,12 @@ class ClipWorkTimeApp:
         self.status_var = tk.StringVar(value="就绪")
         self.match_var = tk.StringVar(value="")
         self.folder_hint_var = tk.StringVar(value="按所在子文件夹汇总 · 双击文件可定位到资源管理器")
+        self.chart_year_var = tk.StringVar(value="")
+        self.chart_scope_title_var = tk.StringVar(value="按创建时间统计")
+        self.chart_scope_sub_var = tk.StringVar(value="选择“按年统计”或“按月统计”查看柱状图")
+        self.chart_total_var = tk.StringVar(value="—")
+        self.chart_avg_var = tk.StringVar(value="—")
+        self.chart_total_caption_var = tk.StringVar(value="累计工作时间")
 
         self._configure_window()
         self._configure_styles()
@@ -127,18 +142,18 @@ class ClipWorkTimeApp:
     # ------------------------------------------------------------------ window & styles
     def _configure_window(self) -> None:
         self.root.title(f"{APP_NAME}  v{APP_VERSION}")
-        width, height = 1340, 910
+        width, height = 1340, 980
         try:
             screen_w = self.root.winfo_screenwidth()
             screen_h = self.root.winfo_screenheight()
             width = min(width, max(1040, screen_w - 120))
-            height = min(height, max(720, screen_h - 140))
+            height = min(height, max(760, screen_h - 160))
         except Exception:
             pass
         x = max(0, (self.root.winfo_screenwidth() - width) // 2)
         y = max(0, (self.root.winfo_screenheight() - height) // 2 - 16)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
-        self.root.minsize(1040, 720)
+        self.root.minsize(1040, 760)
         self.root.configure(bg=BG)
         try:
             icon = resource_path(os.path.join("assets", "app.ico"))
@@ -222,6 +237,23 @@ class ClipWorkTimeApp:
             width=12,
         )
         style.map("Clip.Vertical.TScrollbar", background=[("active", "#98A2B3")])
+        style.configure(
+            "Clip.TCombobox",
+            fieldbackground=SURFACE,
+            background=SURFACE,
+            foreground=TEXT,
+            arrowcolor=TEXT_SECONDARY,
+            bordercolor=BORDER,
+            lightcolor=BORDER,
+            darkcolor=BORDER,
+            padding=5,
+        )
+        style.map(
+            "Clip.TCombobox",
+            fieldbackground=[("readonly", SURFACE)],
+            selectbackground=[("readonly", SURFACE)],
+            selectforeground=[("readonly", TEXT)],
+        )
 
     # ------------------------------------------------------------------ UI construction
     def _build_ui(self) -> None:
@@ -469,7 +501,108 @@ class ClipWorkTimeApp:
         self.folder_tree.tag_configure("odd", background=ROW_ALT)
         self.folder_tree.tag_configure("total_row", font=(FONT, 10, "bold"), foreground=ACCENT_DARK, background="#F4F3FF")
 
+        # ---- creation-time bar chart tab
+        self.time_tab = tk.Frame(self.notebook, bg=SURFACE)
+        self.notebook.add(self.time_tab, text="  时间图表  ")
+        self._build_time_tab()
+
         self._refresh_headings()
+
+    def _build_time_tab(self) -> None:
+        controls = tk.Frame(self.time_tab, bg=SURFACE)
+        controls.pack(fill="x", padx=12, pady=(8, 4))
+        tk.Label(controls, text="创建时间", font=(FONT, 10, "bold"), fg=TEXT, bg=SURFACE).pack(side="left", padx=(2, 12))
+
+        def mode_button(text: str, command) -> tk.Button:
+            return tk.Button(
+                controls,
+                text=text,
+                command=command,
+                font=(FONT, 10),
+                relief="flat",
+                bd=0,
+                padx=16,
+                pady=6,
+                cursor="hand2",
+                highlightthickness=0,
+            )
+
+        self.year_mode_button = mode_button("按年统计", lambda: self.set_chart_mode("year"))
+        self.year_mode_button.pack(side="left")
+        self.month_mode_button = mode_button("按月统计", lambda: self.set_chart_mode("month"))
+        self.month_mode_button.pack(side="left", padx=(4, 0))
+
+        self.chart_year_label = tk.Label(controls, text="年份", font=(FONT, 10), fg=TEXT_SECONDARY, bg=SURFACE)
+        self.year_combo = ttk.Combobox(
+            controls,
+            textvariable=self.chart_year_var,
+            state="readonly",
+            width=7,
+            font=(FONT_NUM, 10),
+            style="Clip.TCombobox",
+            values=[],
+        )
+        self.year_combo.bind("<<ComboboxSelected>>", self._on_chart_year_changed)
+        self.chart_year_label.pack(side="left", padx=(22, 6))
+        self.year_combo.pack(side="left")
+        # Start in year mode, so the month-mode year picker is hidden initially.
+        self.chart_year_label.pack_forget()
+        self.year_combo.pack_forget()
+
+        self.chart_reset_button = tk.Button(
+            controls,
+            text="重置选择",
+            command=self.reset_chart_selection,
+            font=(FONT, 9),
+            fg=ACCENT_DARK,
+            bg=SURFACE,
+            activeforeground=ACCENT_DARK,
+            activebackground=ACCENT_SOFT,
+            disabledforeground="#98A2B3",
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=6,
+            cursor="hand2",
+            highlightthickness=1,
+            highlightbackground=BORDER,
+        )
+        self.chart_reset_button.pack(side="left", padx=(16, 0))
+        self.chart_reset_button.configure(state="disabled")
+        tk.Label(
+            controls,
+            text="点击柱子筛选周期 · 再次点击取消",
+            font=(FONT, 9),
+            fg="#98A2B3",
+            bg=SURFACE,
+        ).pack(side="right", padx=(0, 4))
+
+        scope = tk.Frame(self.time_tab, bg="#F8FAFC", highlightbackground=BORDER, highlightthickness=1)
+        scope.pack(fill="x", padx=12, pady=(0, 4))
+        left = tk.Frame(scope, bg="#F8FAFC")
+        left.pack(side="left", fill="x", expand=True, padx=16, pady=8)
+        tk.Label(left, textvariable=self.chart_scope_title_var, font=(FONT, 12, "bold"), fg=TEXT, bg="#F8FAFC", anchor="w").pack(anchor="w")
+        tk.Label(left, textvariable=self.chart_scope_sub_var, font=(FONT, 9), fg=MUTED, bg="#F8FAFC", anchor="w").pack(anchor="w", pady=(2, 0))
+
+        metrics = tk.Frame(scope, bg="#F8FAFC")
+        metrics.pack(side="right", padx=10, pady=6)
+
+        def metric_block(caption_var, value_var, value_fg=TEXT, value_size=17):
+            block = tk.Frame(metrics, bg="#F8FAFC")
+            block.pack(side="left", padx=10)
+            tk.Label(block, textvariable=caption_var, font=(FONT, 9), fg=MUTED, bg="#F8FAFC", anchor="w").pack(anchor="w")
+            tk.Label(block, textvariable=value_var, font=(FONT_NUM, value_size, "bold"), fg=value_fg, bg="#F8FAFC", anchor="w").pack(anchor="w", pady=(2, 0))
+            return block
+
+        metric_block(self.chart_total_caption_var, self.chart_total_var, ACCENT_DARK, 15)
+        self.chart_avg_caption_var = tk.StringVar(value="平均工时/文件")
+        self.chart_avg_block = metric_block(self.chart_avg_caption_var, self.chart_avg_var, TEXT, 14)
+
+        chart_holder = tk.Frame(self.time_tab, bg=SURFACE)
+        chart_holder.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        self.bar_chart = BarChart(chart_holder, on_select=self._on_chart_bar_clicked, height=320)
+        self.bar_chart.pack(fill="both", expand=True)
+        self._update_chart_mode_buttons()
 
     def _build_footer(self) -> None:
         footer = tk.Frame(self.root, bg="#E9ECF3", height=34)
@@ -527,6 +660,7 @@ class ClipWorkTimeApp:
         self._clear_tree(self.folder_tree)
         self.match_var.set("")
         self._reset_cards_loading()
+        self.refresh_time_chart(reset=True)
         worker = threading.Thread(target=self._scan_worker, args=(folder,), daemon=True)
         worker.start()
         self._poll_job = self.root.after(50, self._poll_messages)
@@ -595,6 +729,7 @@ class ClipWorkTimeApp:
         self._update_cards(summary)
         self.refresh_file_table()
         self.refresh_folder_table()
+        self.refresh_time_chart(reset=True)
         if not records and not cancelled:
             messagebox.showinfo("没有找到文件", f"所选文件夹及其子文件夹中没有 .clip 文件：\n\n{self.scan_folder_path}", parent=self.root)
 
@@ -823,6 +958,140 @@ class ClipWorkTimeApp:
                 tags=("total_row",),
             )
         self._refresh_headings()
+
+    # ------------------------------------------------------------------ creation-time bar chart
+    def _update_chart_mode_buttons(self) -> None:
+        for button, mode in ((self.year_mode_button, "year"), (self.month_mode_button, "month")):
+            if self.chart_mode == mode:
+                button.configure(bg=ACCENT, fg="#FFFFFF", activebackground=ACCENT_DARK, activeforeground="#FFFFFF")
+            else:
+                button.configure(bg="#F2F4F7", fg=TEXT_SECONDARY, activebackground=ACCENT_SOFT, activeforeground=ACCENT_DARK)
+
+    def set_chart_mode(self, mode: str) -> None:
+        if mode not in ("year", "month") or mode == self.chart_mode:
+            return
+        self.chart_mode = mode
+        self.chart_selected = None
+        self._update_chart_mode_buttons()
+        if mode == "month":
+            self.chart_year_label.pack(side="left", padx=(22, 6), before=self.chart_reset_button)
+            self.year_combo.pack(side="left", before=self.chart_reset_button)
+        else:
+            self.chart_year_label.pack_forget()
+            self.year_combo.pack_forget()
+        self.refresh_time_chart()
+
+    def _on_chart_year_changed(self, _event=None) -> None:
+        if self.chart_mode == "month":
+            self.chart_selected = None
+            self.refresh_time_chart()
+
+    def _on_chart_bar_clicked(self, index: int) -> None:
+        if not (0 <= index < len(self.chart_buckets)):
+            return
+        self.chart_selected = None if self.chart_selected == index else index
+        self.bar_chart.set_selected(self.chart_selected)
+        self._update_chart_scope()
+        self._update_chart_reset_button()
+
+    def reset_chart_selection(self) -> None:
+        if self.chart_selected is None:
+            return
+        self.chart_selected = None
+        if hasattr(self, "bar_chart"):
+            self.bar_chart.set_selected(None)
+        self._update_chart_scope()
+        self._update_chart_reset_button()
+
+    def _update_chart_reset_button(self) -> None:
+        if hasattr(self, "chart_reset_button"):
+            self.chart_reset_button.configure(state="normal" if self.chart_selected is not None else "disabled")
+
+    def refresh_time_chart(self, reset: bool = False) -> None:
+        """Recompute creation-time buckets and redraw the independent chart page."""
+        if not hasattr(self, "bar_chart"):
+            return
+        if reset:
+            self.chart_selected = None
+            self.chart_years = available_creation_years(self.records)
+            year_values = [str(year) for year in self.chart_years]
+            self.year_combo.configure(values=year_values)
+            if self.chart_year_var.get() not in year_values:
+                self.chart_year_var.set(year_values[0] if year_values else "")
+        if self.chart_mode == "year":
+            self.chart_buckets = aggregate_by_year(self.records)
+        else:
+            selected_year = self.chart_year_var.get().strip()
+            if selected_year:
+                try:
+                    self.chart_buckets = aggregate_by_month(self.records, int(selected_year))
+                except ValueError:
+                    self.chart_buckets = []
+            else:
+                self.chart_buckets = []
+        if self.chart_selected is not None and not (0 <= self.chart_selected < len(self.chart_buckets)):
+            self.chart_selected = None
+        self.bar_chart.set_data(self.chart_buckets, self.chart_mode, self.chart_selected)
+        self._update_chart_scope()
+        self._update_chart_reset_button()
+
+    @staticmethod
+    def _bucket_counts_text(buckets: list[TimeBucket]) -> str:
+        files = sum(b.files for b in buckets)
+        recorded = sum(b.recorded_files for b in buckets)
+        no_record = sum(b.no_record_files for b in buckets)
+        errors = sum(b.error_files for b in buckets)
+        parts = [f"{files} 个文件"]
+        if recorded != files:
+            parts.append(f"已记录 {recorded}")
+        if no_record:
+            parts.append(f"未记录 {no_record}")
+        if errors:
+            parts.append(f"读取失败 {errors}")
+        return " · ".join(parts)
+
+    def _update_chart_scope(self) -> None:
+        if not self.chart_buckets:
+            self.chart_scope_title_var.set("暂无创建时间数据")
+            self.chart_scope_sub_var.set(
+                "当前扫描结果中没有可用的创建时间信息" if self.records else "请选择包含 .clip 文件的文件夹并开始统计"
+            )
+            self.chart_total_caption_var.set("累计工作时间")
+            self.chart_total_var.set("—")
+            self.chart_avg_var.set("—")
+            return
+        buckets = self.chart_buckets
+        selected_bucket = buckets[self.chart_selected] if self.chart_selected is not None else None
+        display = [selected_bucket] if selected_bucket is not None else buckets
+        counts_text = self._bucket_counts_text(display)
+        if self.chart_mode == "year":
+            if selected_bucket is not None:
+                title = f"{selected_bucket.year}年"
+                subtitle = f"按文件创建时间 · 仅统计该年度 · {counts_text}"
+                caption = "所选年度累计工时"
+            else:
+                title = "全部年份 · 按年统计"
+                subtitle = f"按文件创建时间 · 按年度汇总 · {len(buckets)} 个年度 · {counts_text}"
+                caption = "全部年度累计工时"
+        else:
+            year = buckets[0].year
+            if selected_bucket is not None:
+                title = f"{selected_bucket.year}年{selected_bucket.month}月"
+                subtitle = f"按文件创建时间 · 仅统计该月份 · {counts_text}"
+                caption = "所选月份累计工时"
+            else:
+                active_months = sum(1 for bucket in buckets if bucket.files > 0)
+                title = f"{year}年 · 按月统计"
+                subtitle = f"按文件创建时间 · 仅统计 {year} 年 · {active_months} 个月有工时 · {counts_text}"
+                caption = f"{year} 年累计工时"
+        total_ms = sum(bucket.total_ms for bucket in display)
+        files = sum(bucket.files for bucket in display)
+        recorded = sum(bucket.recorded_files for bucket in display)
+        self.chart_scope_title_var.set(title)
+        self.chart_scope_sub_var.set(subtitle)
+        self.chart_total_caption_var.set(caption)
+        self.chart_total_var.set(format_detailed(total_ms))
+        self.chart_avg_var.set(format_detailed(round(total_ms / recorded)) if recorded else "—")
 
     def _on_file_double_click(self, event) -> None:
         row_id = self.file_tree.identify_row(event.y)

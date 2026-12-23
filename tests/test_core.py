@@ -6,13 +6,18 @@ import struct
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from clip_worktime.core import (  # noqa: E402
+    ClipResult,
     ClipFormatError,
     _query_work_times,
     _read_sqlite_payload,
+    aggregate_by_month,
+    aggregate_by_year,
+    available_creation_years,
     export_csv,
     format_detailed,
     format_hms,
@@ -103,6 +108,8 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(result.status, "ok")
         self.assertEqual(result.work_ms, 15235160)
         self.assertEqual(result.canvas_count, 1)
+        self.assertGreater(result.created_ns, 0)
+        self.assertTrue(result.created_text)
 
     def test_multiple_canvases_are_summed(self):
         path = self.write("multi.clip", make_clip([1000, None, 2500]))
@@ -189,6 +196,7 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(ok["累计工作时间"], "4:13:55.160")
         self.assertEqual(ok["工作时间(毫秒)"], "15235160")
         self.assertEqual(ok["状态"], "已记录")
+        self.assertTrue(ok["创建时间"])
         bad = next(r for r in rows if r["文件名"] == "bad.clip")
         self.assertEqual(bad["状态"], "读取失败")
         self.assertTrue(bad["错误信息"])
@@ -205,6 +213,89 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(raw_before, raw_after)
         self.assertEqual(before.st_size, after.st_size)
         self.assertEqual(before.st_mtime_ns, after.st_mtime_ns)
+
+
+class CreationTimeStatisticsTests(unittest.TestCase):
+    def setUp(self):
+        self.root = r"D:\art"
+
+        def rec(name, created, work_ms=None, status="ok", folder=""):
+            return ClipResult(
+                path=os.path.join(self.root, folder, name),
+                root=self.root,
+                status=status,
+                work_ms=work_ms,
+                created_ns=int(created.timestamp() * 1_000_000_000) if created else 0,
+            )
+
+        self.records = [
+            rec("a.clip", datetime(2024, 12, 31, 23, 59, 59), 1000),
+            rec("b.clip", datetime(2025, 1, 1, 0, 0, 0), 3_600_000),
+            rec("c.clip", datetime(2025, 3, 15, 10, 30, 0), 7_200_000, folder="sub"),
+            rec("d.clip", datetime(2025, 3, 20, 8, 0, 0), None, status="no_record"),
+            rec("e.clip", datetime(2026, 1, 2, 12, 0, 0), None, status="error"),
+            rec("f.clip", datetime(2026, 2, 2, 9, 0, 0), 5000),
+            rec("no-time.clip", None, 999_999),
+        ]
+
+    def test_available_years(self):
+        self.assertEqual(available_creation_years(self.records), [2026, 2025, 2024])
+
+    def test_group_by_creation_year(self):
+        rows = aggregate_by_year(self.records)
+        self.assertEqual([r.period for r in rows], ["2024", "2025", "2026"])
+        self.assertEqual([r.label for r in rows], ["2024年", "2025年", "2026年"])
+        self.assertEqual([r.files for r in rows], [1, 3, 2])
+        self.assertEqual([r.recorded_files for r in rows], [1, 2, 1])
+        self.assertEqual([r.total_ms for r in rows], [1000, 10_800_000, 5000])
+        self.assertEqual(rows[1].no_record_files, 1)
+        self.assertEqual(rows[2].error_files, 1)
+        self.assertEqual(rows[1].average_ms, 5_400_000)
+        self.assertEqual(sum(r.total_ms for r in rows), 10_806_000)
+
+    def test_group_by_month_only_counts_selected_year(self):
+        rows = aggregate_by_month(self.records, 2025)
+        self.assertEqual(len(rows), 12)
+        self.assertEqual([r.month for r in rows], list(range(1, 13)))
+        self.assertEqual([r.period for r in rows][:4], ["2025-01", "2025-02", "2025-03", "2025-04"])
+        self.assertEqual([r.label for r in rows][:4], ["1月", "2月", "3月", "4月"])
+        self.assertEqual(rows[0].total_ms, 3_600_000)
+        self.assertEqual(rows[0].files, 1)
+        self.assertEqual(rows[2].total_ms, 7_200_000)
+        self.assertEqual(rows[2].files, 2)
+        self.assertEqual(rows[2].recorded_files, 1)
+        self.assertEqual(rows[2].no_record_files, 1)
+        self.assertEqual(rows[2].average_ms, 7_200_000)
+        for month in (2, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+            self.assertEqual(rows[month - 1].files, 0)
+            self.assertEqual(rows[month - 1].total_ms, 0)
+        # Files created in 2024 and 2026 must not leak into 2025's monthly view.
+        self.assertEqual(sum(r.files for r in rows), 3)
+        self.assertEqual(sum(r.total_ms for r in rows), 10_800_000)
+
+    def test_month_view_for_other_years(self):
+        rows_2024 = aggregate_by_month(self.records, 2024)
+        self.assertEqual(rows_2024[11].files, 1)
+        self.assertEqual(rows_2024[11].total_ms, 1000)
+        self.assertEqual(sum(r.files for r in rows_2024), 1)
+        rows_2026 = aggregate_by_month(self.records, 2026)
+        self.assertEqual([r.files for r in rows_2026][:2], [1, 1])
+        self.assertEqual(rows_2026[0].error_files, 1)
+        self.assertEqual(rows_2026[1].total_ms, 5000)
+        self.assertEqual(sum(r.total_ms for r in rows_2026), 5000)
+        empty = aggregate_by_month(self.records, 1999)
+        self.assertEqual(len(empty), 12)
+        self.assertTrue(all(r.files == 0 and r.total_ms == 0 for r in empty))
+
+    def test_yearly_total_equals_sum_of_its_months(self):
+        for year_bucket in aggregate_by_year(self.records):
+            months = aggregate_by_month(self.records, year_bucket.year)
+            self.assertEqual(sum(m.total_ms for m in months), year_bucket.total_ms)
+            self.assertEqual(sum(m.files for m in months), year_bucket.files)
+
+    def test_missing_creation_time_is_not_counted(self):
+        self.assertEqual(sum(r.total_ms for r in aggregate_by_year(self.records)), 10_806_000)
+        self.assertEqual(sum(r.total_ms for r in aggregate_by_month(self.records, 2025)), 10_800_000)
 
 
 if __name__ == "__main__":

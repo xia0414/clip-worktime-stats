@@ -16,6 +16,7 @@
 - 汇总 **累计工作时间、文件总数、已记录/未记录/失败数量、平均时间、最长单文件**。
 - **文件明细**：文件名、所在文件夹、累计工时（`时:分:秒.毫秒`）、最后修改时间、读取状态；支持搜索、列排序、双击定位。
 - **文件夹汇总**：按 `.clip` 所在子文件夹统计文件数、有效记录、累计工时、平均工时和占比。
+- **时间图表（独立页面）**：按 Windows 文件创建时间归类，用自适应缩放的柱状图展示工时。可选择 **按年统计**（每个柱为一整年）或 **按月统计**（选择年份后显示该年 1–12 月），两种模式都只统计对应周期；点击柱子可过滤为该年/该月，悬停显示精确工时、文件数、平均工时和占比。
 - 一键导出 UTF-8（带 BOM）CSV，可直接使用 Excel 打开。
 - 扫描在后台线程执行，界面保持响应。
 - 单个坏文件不会中断整批统计：非原生 `.clip`、截断或损坏文件会单独标记原因。
@@ -44,6 +45,7 @@ CSFCHUNK 容器
 - 一个文件若包含多个画布记录，会累加所有画布的 `CanvasWorkTime`。
 - 数值为 `0` 属于“已记录，0 小时”；`NULL` 或没有记录属于“未记录”，不计入总工时，但仍计入文件总数。
 - 复制 `.clip` 会继承原文件的工作时间；CSP 4.1+ 可通过“清除画布工作时间”重置。结果反映的是文件当前保存的累计值。
+- 时间图表的时间口径是文件系统的**创建时间**（本地时区），不是最后修改时间。复制文件通常会产生新的创建时间；同磁盘移动通常保留原创建时间。每个文件只归入其创建年份或月份一次，因此各年合计与逐月合计一致；缺少有效创建时间的记录不进入图表。
 - 该项目是第三方开源工具，与 CELSYS / Clip Studio Paint 官方无关。
 
 ## 快速开始
@@ -60,8 +62,8 @@ python main.py
 
 1. 点击 **选择…**，选择包含 `.clip` 的文件夹（会选择所有子文件夹）。
 2. 点击 **开始统计**（或按 `F5`）；也可以在路径框直接输入/粘贴路径后按回车。
-3. 在“文件明细”中搜索、排序，在“文件夹汇总”中查看占比。
-4. 点击 **导出 CSV…**（或 `Ctrl+E`）保存明细。
+3. 打开 **时间图表**：在“按年统计 / 按月统计”间切换，按月模式下可选择年份，点击柱子筛选单个年/月。
+4. 在“文件明细”中搜索、排序，在“文件夹汇总”中查看占比，点击 **导出 CSV…**（或 `Ctrl+E`）保存明细（含创建时间列）。
 
 也可以把初始文件夹作为参数传入：
 
@@ -96,14 +98,15 @@ pyinstaller --noconfirm --clean --onefile --windowed `
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-测试会生成临时合成 `.clip`（外层 CSFCHUNK + 内嵌 SQLite）并覆盖：单值、多画布累加、`NULL`、零值、负数、截断、坏文件、大小写扩展名、递归扫描、汇总、CSV 导出、原始文件只读性。GitHub Actions 会在 Windows 和 Ubuntu 的 Python 3.12 上运行这些测试。
+测试会生成临时合成 `.clip`（外层 CSFCHUNK + 内嵌 SQLite）并覆盖：单值、多画布累加、`NULL`、零值、负数、截断、坏文件、大小写扩展名、递归扫描、汇总、CSV 导出、原始文件只读性，以及创建时间的按年/按月分组、跨年隔离和异常记录处理。GitHub Actions 会在 Windows 和 Ubuntu 的 Python 3.12 上运行这些测试。
 
 ## 项目结构
 
 ```text
 clip_worktime/
 ├── core.py       # 只读容器解析、工作时间内嵌数据库查询、汇总、CSV 导出
-├── gui.py        # Tkinter 桌面界面
+├── gui.py        # Tkinter 桌面界面（明细、文件夹汇总、时间图表）
+├── charts.py     # Canvas 交互式柱状图：自适应坐标轴、悬停提示、点击选中
 ├── cli.py        # 命令行界面
 ├── __main__.py   # python -m clip_worktime 入口
 assets/           # 应用图标
@@ -116,7 +119,7 @@ version_info.txt  # Windows 可执行文件版本信息
 
 ## English
 
-A small, read-only Windows/Linux Python tool for CLIP STUDIO PAINT `.clip` projects. It walks the `CSFCHUNK` container, extracts the embedded SQLite metadata in memory, reads `Canvas.CanvasWorkTime` (milliseconds), and presents per-file and per-folder accumulated work time in a Tkinter GUI or CLI, with CSV export. It never writes to your artwork files and collects no telemetry. Licensed under MIT.
+A small, read-only Windows/Linux Python tool for CLIP STUDIO PAINT `.clip` projects. It walks the `CSFCHUNK` container, extracts the embedded SQLite metadata in memory, reads `Canvas.CanvasWorkTime` (milliseconds), and presents per-file and per-folder accumulated work time in a Tkinter GUI or CLI, with CSV export. Version 1.1 adds an interactive bar-chart page that groups work time by file creation year or by month within a selected year, with click-to-filter and hover details. It never writes to your artwork files and collects no telemetry. Licensed under MIT.
 
 ## License
 
