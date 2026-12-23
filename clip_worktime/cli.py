@@ -37,13 +37,17 @@ def main(argv: list[str] | None = None) -> int:
         prog="clip-worktime",
         description="只读统计文件夹中所有 .clip 文件的累计工作时间（CanvasWorkTime）。",
     )
-    parser.add_argument("folder", nargs="?", default=DEFAULT_FOLDER, help="要递归扫描的文件夹")
+    parser.add_argument("folder", nargs="?", default=None, help="要递归扫描的文件夹")
     parser.add_argument("--csv", metavar="文件", help="将明细导出为 UTF-8 CSV")
     parser.add_argument("--no-color", action="store_true", help="保留参数；输出本身不含颜色控制符")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     args = parser.parse_args(argv)
 
-    root = os.path.abspath(os.path.expanduser(args.folder))
+    folder_arg = args.folder if args.folder is not None else DEFAULT_FOLDER
+    if not folder_arg:
+        print("错误：请指定要扫描的文件夹。\n用法：clip-worktime <文件夹路径> [--csv 输出.csv]", file=sys.stderr)
+        return 2
+    root = os.path.abspath(os.path.expanduser(folder_arg))
     if not os.path.isdir(root):
         print(f"错误：文件夹不存在或不可访问：{root}", file=sys.stderr)
         return 2
